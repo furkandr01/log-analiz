@@ -14,19 +14,31 @@ struct Giris {
     zaman: NaiveDateTime,
 }
 
-fn ayristir(satir: &str) -> Option<Giris> {
-    let parcalar: Vec<&str> = satir.split_whitespace().collect();
-    if parcalar.len() != 4 {
-        return None;
+fn tekrar_sayisi(satir: &str) -> u32 {
+    match satir.split_once("message repeated ") {
+        Some((_, kalan)) => kalan
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1),
+        None => 1, // normal satır kaç deneme?
     }
-    let basarili = match parcalar[1] {
-        "OK" => true,
-        "FAIL" => false,
-        _ => return None,
+}
+
+fn ayristir(satir: &str) -> Option<Giris> {
+    let (bas, son) = satir.rsplit_once(" from ")?;
+    let basarili = if bas.contains("Accepted password for ") {
+        true
+    } else if bas.contains("Failed password for ") {
+        false
+    } else {
+        return None;
     };
-    let ip = parcalar[3].strip_prefix("ip=")?.parse().ok()?;
-    let kullanici = parcalar[2].strip_prefix("user=")?.to_string();
-    let zaman = NaiveDateTime::parse_from_str(parcalar[0], "%Y-%m-%dT%H:%M:%S").ok()?;
+    let kullanici = bas.split_whitespace().last()?.to_string();
+    let ip = son.split_whitespace().next()?.parse().ok()?;
+    // Logda yıl yok, 2026 varsayıyoruz
+    let tarih = format!("2026 {}", satir.get(..15)?);
+    let zaman = NaiveDateTime::parse_from_str(&tarih, "%Y %b %d %H:%M:%S").ok()?;
     Some(Giris {
         basarili,
         ip,
@@ -55,17 +67,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut ipler: HashMap<IpAddr, Ozet> = HashMap::new();
     let mut bozuk = 0;
     let mut kullanicilar: HashMap<String, u32> = HashMap::new();
+
     for satir in BufReader::new(dosya).lines() {
-        match ayristir(&satir?) {
+        let satir = satir?;
+        match ayristir(&satir) {
             Some(giris) => {
                 let ozet = ipler.entry(giris.ip).or_default();
                 if !giris.basarili {
-                    ozet.son_denemeler.push_back(giris.zaman);
-                    while (giris.zaman - ozet.son_denemeler[0]).num_seconds() > 60 {
-                        ozet.son_denemeler.pop_front();
+                    for _ in 0..tekrar_sayisi(&satir) {
+                        ozet.son_denemeler.push_back(giris.zaman);
+                        while (giris.zaman - ozet.son_denemeler[0]).num_seconds() > 60 {
+                            ozet.son_denemeler.pop_front();
+                        }
+                        ozet.hata = ozet.hata.max(ozet.son_denemeler.len() as u32);
+                        *kullanicilar.entry(giris.kullanici.clone()).or_default() += 1;
                     }
-                    ozet.hata = ozet.hata.max(ozet.son_denemeler.len() as u32);
-                    *kullanicilar.entry(giris.kullanici).or_default() += 1;
                 } else if ozet.hata >= esik {
                     ozet.hatadan_sonra_giris = true;
                 }
@@ -83,7 +99,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         println!("{ip:<16} 1 dk içinde en çok {} başarısız{uyari}", o.hata);
     }
-    println!("Okunamayan satır: {bozuk}");
+    println!("Atlanan satır: {bozuk}");
     let mut sirali: Vec<_> = kullanicilar.iter().collect();
     sirali.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     println!("En çok denenen kullanıcılar:");
@@ -99,9 +115,9 @@ mod testler {
 
     #[test]
     fn gecerli_satir_okunur() {
-        let g = ayristir("2026-12-28T09:00:01 FAIL user=a ip=192.0.2.1").unwrap();
+        let g = ayristir("Dec 10 11:04:45 LabSZ sshd[25539]: Failed password for invalid user user from 103.99.0.122 port 52683 ssh2").unwrap();
         assert!(!g.basarili);
-        assert_eq!(g.ip.to_string(), "192.0.2.1");
+        assert_eq!(g.ip.to_string(), "103.99.0.122");
     }
 
     #[test]
@@ -111,7 +127,7 @@ mod testler {
 
     #[test]
     fn gecersiz_ip_reddedilir() {
-        let satir = "2026-12-28T09:00:01 FAIL user=a ip=abc";
+        let satir = "Dec 10 11:04:45 LabSZ sshd[1]: Failed password for root from abc port 22 ssh2";
         assert_eq!(ayristir(satir), None);
     }
 }
